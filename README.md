@@ -130,7 +130,13 @@ colors, Warp-like dark theme with pill tabs and command-block accent bars
 prompt detection). Keys: type to the shell, `Ctrl+T` new tab, `Ctrl+W` close tab,
 `Alt+1..9` switch, `F2` toggles the **agent pane** — a second shell pane
 where you run an external agent CLI (`opencode`, `claude`, `codex`, …)
-interactively. Exits when the last tab's shell exits.
+interactively. The bordered **prompt box** at the bottom (like Warp Agent
+CLI) is the chat input: `Ctrl+P`/`F3` focuses it, type your message, Enter
+sends it to the agent pane (type `opencode` there first to start your agent
+CLI), a leading `!` runs the line in the active shell tab instead, `Esc`
+returns focus to the shell. On a fresh tab the welcome overlay shows
+project path, AGENTS.md/skills status, and MCP status over blank rows.
+Exits when the last tab's shell exits.
 
 Deliberate cuts vs Warp: text-grid rendering inside your terminal window
 (no separate GUI window/GPU), heuristic block detection (no exit codes or

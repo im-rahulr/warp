@@ -166,9 +166,12 @@ fn header_height() -> u16 {
 fn footer_height() -> u16 {
     1
 }
+fn prompt_height() -> u16 {
+    3 // bordered prompt box: top border / input / bottom border
+}
 
 fn content_rows(rows: u16) -> u16 {
-    rows.saturating_sub(header_height() + footer_height()).max(1)
+    rows.saturating_sub(header_height() + prompt_height() + footer_height()).max(1)
 }
 
 // Warp-like theme (approximated truecolor values) + command-block gutter.
@@ -310,8 +313,207 @@ struct App {
     active: usize,
     agent: Option<ShellTab>,
     agent_focus: bool,
+    /// Bottom prompt-box buffer (Warp Agent CLI-like agent input).
+    prompt: String,
+    prompt_focus: bool,
+    /// Status-line values, computed once at startup.
+    agent_label: String,
+    status_cwd: String,
+    status_branch: String,
+    /// Welcome overlay lines drawn over blank rows of the main pane.
+    home_lines: Vec<OverlayLine>,
     rx: Receiver<(u64, Bytes)>,
     next_id: u64,
+}
+
+/// One line of the welcome/info overlay (styled by kind when drawn).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayLine {
+    pub text: String,
+    pub kind: OverlayKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayKind {
+    Title,
+    Dim,
+    Bold,
+    Ok,
+}
+
+fn user_name() -> Option<String> {
+    std::env::var("USERNAME").ok().filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("USER").ok().filter(|s| !s.is_empty()))
+}
+
+fn home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+}
+
+/// `~/Documents/...` rendering of the current directory.
+pub fn short_cwd() -> String {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    if let Some(home) = home_dir() {
+        if let Ok(rest) = cwd.strip_prefix(&home) {
+            let rest = rest.to_string_lossy().replace('\\', "/");
+            return if rest.is_empty() { "~".to_owned() } else { format!("~/{rest}") };
+        }
+    }
+    cwd.to_string_lossy().replace('\\', "/")
+}
+
+fn git_branch() -> String {
+    std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+/// Counts immediate subdirs of `root` that contain a `SKILL.md`.
+fn count_skills_in(root: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else { return 0 };
+    entries
+        .filter_map(Result::ok)
+        .filter(|e| e.path().join("SKILL.md").is_file())
+        .count()
+}
+
+fn count_skills(cwd: &std::path::Path) -> usize {
+    let mut roots = vec![cwd.join(".agents").join("skills")];
+    if let Some(home) = home_dir() {
+        roots.push(home.join(".config").join("opencode").join("skills"));
+        roots.push(home.join(".claude").join("skills"));
+        roots.push(home.join(".agents").join("skills"));
+    }
+    roots.iter().map(|r| count_skills_in(r)).sum()
+}
+
+fn mcp_status(cwd: &std::path::Path, home: Option<&std::path::Path>) -> (String, bool) {
+    let mut candidates = vec![cwd.join(".mcp.json")];
+    if let Some(home) = home {
+        candidates.push(home.join(".warp_cli-local").join(".mcp.json"));
+        candidates.push(home.join(".config").join("opencode").join("opencode.json"));
+    }
+    for c in &candidates {
+        if c.is_file() {
+            return (shorten_path(c, home), true);
+        }
+    }
+    (shorten_path(&candidates[1.min(candidates.len() - 1)], home), false)
+}
+
+fn shorten_path(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    if let Some(home) = home {
+        if let Ok(rest) = path.strip_prefix(home) {
+            let rest = rest.to_string_lossy().replace('\\', "/");
+            return format!("~/{rest}");
+        }
+    }
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn home_lines_from(
+    cwd: &std::path::Path,
+    home: Option<&std::path::Path>,
+    user: Option<&str>,
+    agents_md: bool,
+    skills: usize,
+    mcp: (String, bool),
+) -> Vec<OverlayLine> {
+    fn line(text: impl Into<String>, kind: OverlayKind) -> OverlayLine {
+        OverlayLine { text: text.into(), kind }
+    }
+    let signed_in = match user {
+        Some(u) => format!("Signed in as {u} · local"),
+        None => "local · no sign-in needed".to_owned(),
+    };
+    let mut v = vec![
+        line("warp-nano", OverlayKind::Title),
+        line("dev build", OverlayKind::Dim),
+        line(signed_in, OverlayKind::Dim),
+        line("", OverlayKind::Dim),
+        line(shorten_path(cwd, home), OverlayKind::Bold),
+    ];
+    if agents_md {
+        v.push(line("✓ AGENTS.md loaded", OverlayKind::Ok));
+    } else {
+        v.push(line("○ AGENTS.md not found", OverlayKind::Dim));
+    }
+    if skills > 0 {
+        v.push(line(format!("✓ {skills} skills discovered"), OverlayKind::Ok));
+    } else {
+        v.push(line("○ 0 skills discovered", OverlayKind::Dim));
+    }
+    v.push(line("", OverlayKind::Dim));
+    v.push(line("MCP", OverlayKind::Bold));
+    v.push(line(mcp.0.clone(), OverlayKind::Dim));
+    if mcp.1 {
+        v.push(line("Configured · /mcp", OverlayKind::Ok));
+    } else {
+        v.push(line("Not configured · /mcp", OverlayKind::Dim));
+    }
+    v
+}
+
+fn build_home_lines() -> Vec<OverlayLine> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let home = home_dir();
+    home_lines_from(
+        &cwd,
+        home.as_deref(),
+        user_name().as_deref(),
+        cwd.join("AGENTS.md").is_file(),
+        count_skills(&cwd),
+        mcp_status(&cwd, home.as_deref()),
+    )
+}
+
+/// Decorative ASCII panel drawn over blank rows (right of the info block),
+/// in the spirit of the Warp Agent CLI welcome art.
+const HOME_ART: &[&str] = &[
+    "          *",
+    "  +----------------------+",
+    "  | .    .     +     .   |",
+    "  |   .   *       _  .   |",
+    "  | +     ____      .    |",
+    "  |      |_|_|  .   *    |",
+    "  |  .   |_|_|______.    |",
+    "  | *     .   +    .     |",
+    "  |    .  *    .         |",
+    "  +----------------------+",
+    "             +       *",
+];
+
+/// Where a submitted prompt-bar line goes.
+#[derive(Debug, PartialEq, Eq)]
+enum PromptDest {
+    /// `!command` — run in the active shell tab.
+    Shell(String),
+    /// Plain text — send to the agent pane (starts it on first use).
+    Agent(String),
+}
+
+fn classify_prompt(line: &str) -> Option<PromptDest> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    if let Some(cmd) = line.strip_prefix('!') {
+        let cmd = cmd.trim();
+        if cmd.is_empty() {
+            None
+        } else {
+            Some(PromptDest::Shell(cmd.to_owned()))
+        }
+    } else {
+        Some(PromptDest::Agent(line.to_owned()))
+    }
 }
 
 impl App {
@@ -362,6 +564,37 @@ impl App {
         tab.title = "agent".to_owned();
         self.agent = Some(tab);
         Ok(())
+    }
+
+    /// Submits the prompt-bar buffer: `!cmd` to the active shell tab,
+    /// anything else to the agent pane (spawning it on first use — type
+    /// e.g. `opencode` there first to start your agent CLI).
+    fn send_prompt(&mut self, tx: &Sender<(u64, Bytes)>) {
+        let line = std::mem::take(&mut self.prompt);
+        let Some(dest) = classify_prompt(&line) else { return };
+        match dest {
+            PromptDest::Shell(cmd) => {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    let _ = tab.writer.write_all(cmd.as_bytes());
+                    let _ = tab.writer.write_all(b"\r");
+                    let _ = tab.writer.flush();
+                }
+            }
+            PromptDest::Agent(text) => {
+                if self.agent.is_none() {
+                    if self.spawn_agent(tx).is_err() {
+                        return;
+                    }
+                    let (cols, rows) = terminal::size().unwrap_or((80, 24));
+                    self.resize_all(cols, rows);
+                }
+                if let Some(agent) = &mut self.agent {
+                    let _ = agent.writer.write_all(text.as_bytes());
+                    let _ = agent.writer.write_all(b"\r");
+                    let _ = agent.writer.flush();
+                }
+            }
+        }
     }
 
     /// Removes exited shells. Returns true if the app should quit
@@ -425,6 +658,15 @@ pub fn run() -> u8 {
         active: 0,
         agent: None,
         agent_focus: false,
+        prompt: String::new(),
+        prompt_focus: false,
+        agent_label: std::env::var("WARP_NANO_AGENT_CMD")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "external agent".to_owned()),
+        status_cwd: short_cwd(),
+        status_branch: git_branch(),
+        home_lines: build_home_lines(),
         rx,
         next_id: 1,
     };
@@ -502,6 +744,7 @@ fn handle_key(app: &mut App, tx: &Sender<(u64, Bytes)>, key: &KeyEvent) -> bool 
     // App shortcuts first.
     if is_ctrl(key, 't') {
         app.agent_focus = false;
+        app.prompt_focus = false;
         if let Err(e) = app.spawn_tab(tx, None) {
             let _ = tx.send((u64::MAX, format!("\r\n[warp-nano] {e}\r\n").into_bytes()));
         } else {
@@ -510,7 +753,9 @@ fn handle_key(app: &mut App, tx: &Sender<(u64, Bytes)>, key: &KeyEvent) -> bool 
         return false;
     }
     if is_ctrl(key, 'w') {
-        return app.close_focused();
+        let quit = app.close_focused();
+        app.prompt_focus = false;
+        return quit;
     }
     if key.modifiers.contains(KeyModifiers::ALT) {
         if let KeyCode::Char(c) = key.code {
@@ -519,6 +764,7 @@ fn handle_key(app: &mut App, tx: &Sender<(u64, Bytes)>, key: &KeyEvent) -> bool 
                 if idx < app.tabs.len() {
                     app.active = idx;
                     app.agent_focus = false;
+                    app.prompt_focus = false;
                 }
                 return false;
             }
@@ -537,6 +783,36 @@ fn handle_key(app: &mut App, tx: &Sender<(u64, Bytes)>, key: &KeyEvent) -> bool 
         let (cols, rows) = terminal::size().unwrap_or((80, 24));
         app.resize_all(cols, rows);
         return false;
+    }
+
+    // Prompt bar focus toggle (Ctrl+P / F3).
+    if is_ctrl(key, 'p') || key.code == KeyCode::F(3) {
+        app.prompt_focus = !app.prompt_focus;
+        return false;
+    }
+
+    // Prompt-box editing/sending (when focused, keys go to the buffer,
+    // not the shell). Enter sends; Esc returns focus to the shell pane.
+    if app.prompt_focus {
+        if is_ctrl(key, 'c') || is_ctrl(key, 'u') {
+            app.prompt.clear();
+            return false;
+        }
+        match key.code {
+            KeyCode::Enter => app.send_prompt(tx),
+            KeyCode::Esc => app.prompt_focus = false,
+            KeyCode::Backspace => {
+                app.prompt.pop();
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                app.prompt.push(c);
+            }
+            _ => {}
+        }
+        return app.reap_exited();
     }
 
     if let Some(bytes) = encode_key(key) {
@@ -604,6 +880,7 @@ fn draw_pane(
     y0: u16,
     width: u16,
     height: u16,
+    overlay_lines: Option<&[OverlayLine]>,
 ) -> Result<(), String> {
     let screen = tab.parser.screen();
     // Command-block segmentation over the visible lines (heuristic).
@@ -669,6 +946,100 @@ fn draw_pane(
             emit(out, &style.unwrap(), &text)?;
         }
         queue!(out, ResetColor, SetAttribute(Attribute::Reset)).map_err(|e| e.to_string())?;
+    }
+
+    // Welcome/info overlay: drawn only over rows the shell left blank, so
+    // real terminal content is never overwritten.
+    if let Some(overlay) = overlay_lines {
+        let mut next = 0usize;
+        for row in 0..height {
+            if next >= overlay.len() {
+                break;
+            }
+            if !lines[row as usize].trim().is_empty() {
+                continue;
+            }
+            let item = &overlay[next];
+            next += 1;
+            if item.text.is_empty() {
+                continue;
+            }
+            let shown: String = item.text.chars().take(width as usize).collect();
+            queue!(
+                out,
+                cursor::MoveTo(x0, y0 + row),
+                ResetColor,
+                SetAttribute(Attribute::Reset),
+                SetBackgroundColor(rgb(THEME_BG))
+            )
+            .map_err(|e| e.to_string())?;
+            match item.kind {
+                OverlayKind::Title | OverlayKind::Bold => {
+                    queue!(
+                        out,
+                        SetAttribute(Attribute::Bold),
+                        SetForegroundColor(rgb(THEME_FG)),
+                        Print(shown.as_str())
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                OverlayKind::Dim => {
+                    queue!(
+                        out,
+                        SetForegroundColor(rgb(THEME_DIM)),
+                        Print(shown.as_str())
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                OverlayKind::Ok => {
+                    if let Some(rest) = shown.strip_prefix('✓') {
+                        queue!(
+                            out,
+                            SetForegroundColor(rgb(BLOCK_DONE)),
+                            Print("✓")
+                        )
+                        .map_err(|e| e.to_string())?;
+                        queue!(
+                            out,
+                            SetForegroundColor(rgb(THEME_FG)),
+                            Print(rest)
+                        )
+                        .map_err(|e| e.to_string())?;
+                    } else {
+                        queue!(
+                            out,
+                            SetForegroundColor(rgb(THEME_FG)),
+                            Print(shown.as_str())
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            queue!(out, ResetColor, SetAttribute(Attribute::Reset)).map_err(|e| e.to_string())?;
+        }
+        // Decorative ASCII panel on blank rows, right of the info block.
+        if width >= 70 {
+            let art_x = x0 + ((width as u32 * 55) / 100) as u16;
+            for (i, art) in HOME_ART.iter().enumerate() {
+                let row = (i + 3) as u16;
+                if row >= height {
+                    break;
+                }
+                if lines[row as usize].trim().is_empty() {
+                    queue!(
+                        out,
+                        cursor::MoveTo(art_x, y0 + row),
+                        ResetColor,
+                        SetAttribute(Attribute::Reset),
+                        SetForegroundColor(rgb(THEME_DIM)),
+                        SetBackgroundColor(rgb(THEME_BG)),
+                        Print(art)
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            queue!(out, ResetColor, SetAttribute(Attribute::Reset)).map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }
@@ -763,7 +1134,15 @@ fn draw(app: &App, out: &mut impl Write) -> Result<(), String> {
 
     // Main pane (content starts after the block gutter).
     if let Some(tab) = app.tabs.get(app.active) {
-        draw_pane(out, tab, BLOCK_GUTTER, header_height(), term_width(left_w), crows)?;
+        draw_pane(
+            out,
+            tab,
+            BLOCK_GUTTER,
+            header_height(),
+            term_width(left_w),
+            crows,
+            Some(&app.home_lines),
+        )?;
     }
 
     // Agent pane with separator.
@@ -788,21 +1167,103 @@ fn draw(app: &App, out: &mut impl Write) -> Result<(), String> {
             header_height(),
             term_width(right_w),
             crows,
+            None,
         )?;
     }
 
-    // Footer with focused pane + hints.
-    let focused_name = if app.agent_focus {
-        "agent pane (run `opencode`, `claude`, `codex`, … here)".to_owned()
+    // Prompt box: bordered input at the bottom (Warp Agent CLI-like).
+    // Ctrl+P/F3 focuses it; Enter sends to the agent pane, `!cmd` to the shell tab.
+    let box_y = rows.saturating_sub(1 + prompt_height());
+    let box_x: u16 = 2;
+    let box_w: u16 = cols.saturating_sub(4).max(8);
+    let inner_w = box_w.saturating_sub(2) as usize;
+    let text_x = box_x + 4; // border + space + "> "
+    let avail = (box_w as usize).saturating_sub(6).max(1);
+    let top = format!("┌{}┐", "─".repeat(inner_w));
+    let bottom = format!("└{}┘", "─".repeat(inner_w));
+    let border_color = if app.prompt_focus { rgb(BLOCK_RUNNING) } else { rgb(THEME_DIM) };
+    queue!(
+        out,
+        cursor::MoveTo(box_x, box_y),
+        ResetColor,
+        SetAttribute(Attribute::Reset),
+        SetForegroundColor(border_color),
+        SetBackgroundColor(rgb(BAR_BG)),
+        Print(top.as_str())
+    )
+    .map_err(|e| e.to_string())?;
+    // Middle row: fill, left border, ">", text/placeholder, right border.
+    queue!(
+        out,
+        cursor::MoveTo(box_x + 1, box_y + 1),
+        SetBackgroundColor(rgb(BAR_BG)),
+        Print(" ".repeat(inner_w))
+    )
+    .map_err(|e| e.to_string())?;
+    queue!(
+        out,
+        cursor::MoveTo(box_x, box_y + 1),
+        SetForegroundColor(border_color),
+        Print("│"),
+        cursor::MoveTo(box_x + 2, box_y + 1),
+        Print(">")
+    )
+    .map_err(|e| e.to_string())?;
+    if app.prompt.is_empty() {
+        let placeholder = "? for shortcuts · / for commands · ← for conversations";
+        let (block, ph): (&str, String) = if app.prompt_focus {
+            ("█", placeholder.chars().take(avail.saturating_sub(1)).collect())
+        } else {
+            ("", placeholder.chars().take(avail).collect())
+        };
+        queue!(
+            out,
+            cursor::MoveTo(text_x, box_y + 1),
+            SetForegroundColor(rgb(THEME_FG)),
+            Print(block),
+            SetForegroundColor(rgb(THEME_DIM)),
+            Print(ph.as_str())
+        )
+        .map_err(|e| e.to_string())?;
     } else {
-        app.tabs
-            .get(app.active)
-            .map(|t| format!("tab {}: {}", app.active + 1, t.title))
-            .unwrap_or_default()
+        let chars: Vec<char> = app.prompt.chars().collect();
+        let shown: String = chars.iter().rev().take(avail).rev().collect();
+        queue!(
+            out,
+            cursor::MoveTo(text_x, box_y + 1),
+            SetForegroundColor(rgb(THEME_FG)),
+            Print(shown.as_str())
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    queue!(
+        out,
+        cursor::MoveTo(box_x + box_w - 1, box_y + 1),
+        SetForegroundColor(border_color),
+        Print("│"),
+        cursor::MoveTo(box_x, box_y + 2),
+        Print(bottom.as_str()),
+        ResetColor,
+        SetAttribute(Attribute::Reset)
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Status line under the box: agent/cwd/branch left, key hints right.
+    let hints = "Ctrl+P prompt · Ctrl+T new · Ctrl+W close · Alt+1-9 switch · F2 agent";
+    let left = if app.prompt_focus {
+        "prompt → agent pane · Enter sends · !cmd runs in shell · Esc back ".to_owned()
+    } else {
+        format!("{} {} ⊢ {}  ", app.agent_label, app.status_cwd, app.status_branch)
     };
-    let footer = format!(
-        " {focused_name} · Ctrl+T new tab · Ctrl+W close · Alt+1-9 switch · F2 agent pane "
-    );
+    let mut footer = left;
+    let cur = footer.chars().count();
+    let hints_w = hints.chars().count();
+    if cur + hints_w + 1 <= cols as usize {
+        while footer.chars().count() < cols as usize - hints_w {
+            footer.push(' ');
+        }
+        footer.push_str(hints);
+    }
     let mut footer: String = footer.chars().take(cols as usize).collect();
     while footer.chars().count() < cols as usize {
         footer.push(' ');
@@ -820,8 +1281,12 @@ fn draw(app: &App, out: &mut impl Write) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
-    // Cursor from the focused pane's VT state.
-    if let Some(tab) = app.focused() {
+    // Cursor: prompt box when focused, else the focused pane's VT cursor.
+    if app.prompt_focus {
+        let shown_len = app.prompt.chars().count().min(avail);
+        let cx = text_x + shown_len as u16;
+        queue!(out, cursor::MoveTo(cx, box_y + 1), cursor::Show).map_err(|e| e.to_string())?;
+    } else if let Some(tab) = app.focused() {
         let screen = tab.parser.screen();
         if !screen.hide_cursor() {
             let (crow, ccol) = screen.cursor_position();
@@ -851,7 +1316,7 @@ mod tests {
         assert_eq!(content_layout(80, false), (80, 0));
         assert_eq!(content_layout(90, true), (60, 29));
         assert_eq!(content_layout(20, true), (20, 0)); // too narrow: no agent pane
-        assert_eq!(content_rows(24), 22);
+        assert_eq!(content_rows(24), 19); // header + 3-row prompt box + footer
         assert_eq!(content_rows(1), 1);
     }
 
@@ -874,6 +1339,50 @@ mod tests {
         assert!(!is_prompt_start("$5 discount"));
         assert!(!is_prompt_start("hello world"));
         assert!(!is_prompt_start("total 42"));
+    }
+
+    #[test]
+    fn prompt_classification() {
+        assert_eq!(classify_prompt("!dir"), Some(PromptDest::Shell("dir".into())));
+        assert_eq!(classify_prompt("! dir /b"), Some(PromptDest::Shell("dir /b".into())));
+        assert_eq!(classify_prompt("hello agent"), Some(PromptDest::Agent("hello agent".into())));
+        assert_eq!(classify_prompt("   "), None);
+        assert_eq!(classify_prompt("!"), None);
+        assert_eq!(classify_prompt("  fix the bug  "), Some(PromptDest::Agent("fix the bug".into())));
+    }
+
+    #[test]
+    fn home_overlay_lines() {
+        let v = home_lines_from(
+            std::path::Path::new("/home/u/proj"),
+            Some(std::path::Path::new("/home/u")),
+            Some("rahul"),
+            true,
+            41,
+            ("~/.warp_cli-local/.mcp.json".into(), false),
+        );
+        assert!(v[0].text.contains("warp-nano"));
+        assert!(v.iter().any(|l| l.text.contains("Signed in as rahul")));
+        assert!(v.iter().any(|l| l.kind == OverlayKind::Ok && l.text.contains("AGENTS.md loaded")));
+        assert!(v.iter().any(|l| l.text.contains("41 skills discovered")));
+        assert!(v.iter().any(|l| l.text.contains("Not configured")));
+        assert!(v.iter().any(|l| l.text.contains("~/proj")));
+    }
+
+    #[test]
+    fn skill_counting_requires_skill_md() {
+        let dir = std::env::temp_dir().join(format!("warp-nano-skills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (name, with_skill) in [("a", true), ("b", true), ("c", false)] {
+            let sub = dir.join(name);
+            std::fs::create_dir_all(&sub).unwrap();
+            if with_skill {
+                std::fs::write(sub.join("SKILL.md"), "# skill").unwrap();
+            }
+        }
+        assert_eq!(count_skills_in(&dir), 2);
+        assert_eq!(count_skills_in(&dir.join("missing")), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
