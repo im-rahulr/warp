@@ -125,14 +125,17 @@ cargo build --release            # produces target/release/warp(.exe)
 A Warp-like terminal, nano-style: fullscreen TUI in your current terminal
 window, each tab a real shell on a PTY (ConPTY on Windows — `pwsh` →
 `powershell` → `cmd`; `$SHELL` on Unix), VT100 grid rendering with ANSI
-colors. Keys: type/ergo to the shell, `Ctrl+T` new tab, `Ctrl+W` close tab,
+colors, Warp-like dark theme with pill tabs and command-block accent bars
+(green = finished block, blue = running; bold typed commands, heuristic
+prompt detection). Keys: type to the shell, `Ctrl+T` new tab, `Ctrl+W` close tab,
 `Alt+1..9` switch, `F2` toggles the **agent pane** — a second shell pane
 where you run an external agent CLI (`opencode`, `claude`, `codex`, …)
 interactively. Exits when the last tab's shell exits.
 
-Deliberate cuts vs Warp: text-grid rendering (no GPU), no command-block
-parsing (the shell owns its prompt), no split panes beyond the agent pane,
-no mouse, no account/cloud features.
+Deliberate cuts vs Warp: text-grid rendering inside your terminal window
+(no separate GUI window/GPU), heuristic block detection (no exit codes or
+durations, no block selection/copy), no split panes beyond the agent pane,
+no mouse/scrollbar, no account/cloud features.
 
 ## Development
 

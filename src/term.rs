@@ -3,7 +3,9 @@
 //!
 //! Selected behaviors:
 //! - Full-screen alternate-screen TUI with a VT grid rendered from each
-//!   shell's PTY output (ANSI colors/attributes preserved per cell run).
+//!   shell's PTY output (ANSI colors/attributes preserved per cell run),
+//!   Warp-like dark theme, pill tabs, and command-block accent bars
+//!   (heuristic prompt detection: green = finished block, blue = running).
 //! - Tabs: each tab is its own shell process (ConPTY on Windows, forkpty
 //!   on Unix). `Ctrl+T` new tab, `Ctrl+W` close, `Alt+1..9` switch.
 //! - Agent pane: `F2` toggles a second shell pane (right side) for running
@@ -32,7 +34,7 @@ use crossterm::{
     terminal,
 };
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use vt100::{Color as VtColor, Parser};
+use vt100::{Color as VtColor, Parser, Screen};
 
 type Bytes = Vec<u8>;
 type OutputChannel = (Sender<(u64, Bytes)>, Receiver<(u64, Bytes)>);
@@ -169,6 +171,79 @@ fn content_rows(rows: u16) -> u16 {
     rows.saturating_sub(header_height() + footer_height()).max(1)
 }
 
+// Warp-like theme (approximated truecolor values) + command-block gutter.
+const THEME_BG: (u8, u8, u8) = (18, 18, 23);
+const THEME_FG: (u8, u8, u8) = (210, 215, 225);
+const THEME_DIM: (u8, u8, u8) = (128, 134, 150);
+const TAB_ACTIVE_BG: (u8, u8, u8) = (38, 42, 52);
+const BAR_BG: (u8, u8, u8) = (24, 24, 30);
+const BLOCK_DONE: (u8, u8, u8) = (63, 185, 133);
+const BLOCK_RUNNING: (u8, u8, u8) = (88, 166, 255);
+const BLOCK_IDLE: (u8, u8, u8) = (58, 63, 78);
+/// Columns reserved inside each pane for the block accent bar + gap.
+const BLOCK_GUTTER: u16 = 2;
+
+fn rgb(c: (u8, u8, u8)) -> CtColor {
+    let (r, g, b) = c;
+    CtColor::Rgb { r, g, b }
+}
+
+/// PTY/VT width for a pane of `pane_w` columns (minus the block gutter).
+fn term_width(pane_w: u16) -> u16 {
+    pane_w.saturating_sub(BLOCK_GUTTER).max(1)
+}
+
+/// Column where the typed command starts on a prompt line, if this line
+/// looks like a shell prompt (PowerShell `PS …>`, Unix `$`/`%`/`#` prompts).
+fn prompt_command_col(line: &str) -> Option<usize> {
+    if line.starts_with("PS ") {
+        if let Some(pos) = line.find("> ") {
+            return Some(pos + 2);
+        }
+    }
+    for (i, ch) in line.char_indices() {
+        if matches!(ch, '$' | '%' | '#') {
+            let after = &line[i + ch.len_utf8()..];
+            if after.starts_with(' ') {
+                let pre = &line[..i];
+                if i == 0
+                    || pre.contains('@')
+                    || pre.contains(':')
+                    || pre.contains('~')
+                    || pre.contains('\\')
+                    || pre.contains('/')
+                {
+                    return Some(i + 2);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_prompt_start(line: &str) -> bool {
+    prompt_command_col(line).is_some()
+}
+
+fn line_text(screen: &Screen, row: u16, width: u16) -> String {
+    let mut s = String::new();
+    for col in 0..width {
+        if let Some(cell) = screen.cell(row, col) {
+            if cell.has_contents() {
+                let contents = cell.contents();
+                if !contents.is_empty() {
+                    s.push_str(contents);
+                }
+            } else {
+                s.push(' ');
+            }
+        } else {
+            s.push(' ');
+        }
+    }
+    s
+}
+
 // ------------------------------------------------------------------ encoding
 
 /// Encodes a key event as the byte sequence a shell expects on its PTY.
@@ -270,7 +345,7 @@ impl App {
         let rows = content_rows(rows);
         let id = self.next_id;
         self.next_id += 1;
-        let mut tab = ShellTab::spawn(id, cols.max(1), rows, tx)?;
+        let mut tab = ShellTab::spawn(id, term_width(cols), rows, tx)?;
         if let Some(t) = title {
             tab.title = t.to_owned();
         }
@@ -283,7 +358,7 @@ impl App {
         let (_, right_w) = content_layout(cols, true);
         let id = self.next_id;
         self.next_id += 1;
-        let mut tab = ShellTab::spawn(id, right_w.max(1), content_rows(rows), tx)?;
+        let mut tab = ShellTab::spawn(id, term_width(right_w), content_rows(rows), tx)?;
         tab.title = "agent".to_owned();
         self.agent = Some(tab);
         Ok(())
@@ -332,10 +407,10 @@ impl App {
         let crows = content_rows(rows);
         let (left_w, right_w) = content_layout(cols, self.agent.is_some());
         for tab in &mut self.tabs {
-            tab.resize(left_w.max(1), crows);
+            tab.resize(term_width(left_w), crows);
         }
         if let Some(agent) = &mut self.agent {
-            agent.resize(right_w.max(1), crows);
+            agent.resize(term_width(right_w), crows);
         }
     }
 }
@@ -478,9 +553,17 @@ fn handle_key(app: &mut App, tx: &Sender<(u64, Bytes)>, key: &KeyEvent) -> bool 
 
 // -------------------------------------------------------------------- drawing
 
-fn map_color(c: VtColor) -> CtColor {
+fn fg_color(c: VtColor) -> CtColor {
     match c {
-        VtColor::Default => CtColor::Reset,
+        VtColor::Default => rgb(THEME_FG),
+        VtColor::Rgb(r, g, b) => CtColor::Rgb { r, g, b },
+        VtColor::Idx(i) => CtColor::AnsiValue(i),
+    }
+}
+
+fn bg_color(c: VtColor) -> CtColor {
+    match c {
+        VtColor::Default => rgb(THEME_BG),
         VtColor::Rgb(r, g, b) => CtColor::Rgb { r, g, b },
         VtColor::Idx(i) => CtColor::AnsiValue(i),
     }
@@ -494,8 +577,8 @@ fn emit(out: &mut impl Write, style: &StyleKey, text: &str) -> Result<(), String
         out,
         ResetColor,
         SetAttribute(Attribute::Reset),
-        SetForegroundColor(map_color(fg)),
-        SetBackgroundColor(map_color(bg))
+        SetForegroundColor(fg_color(fg)),
+        SetBackgroundColor(bg_color(bg))
     )
     .map_err(|e| e.to_string())?;
     if bold {
@@ -523,18 +606,44 @@ fn draw_pane(
     height: u16,
 ) -> Result<(), String> {
     let screen = tab.parser.screen();
+    // Command-block segmentation over the visible lines (heuristic).
+    let lines: Vec<String> = (0..height).map(|r| line_text(screen, r, width)).collect();
+    let starts: Vec<bool> = lines.iter().map(|l| is_prompt_start(l)).collect();
+    let first_start = starts.iter().position(|s| *s);
+    let last_start = starts.iter().rposition(|s| *s);
     for row in 0..height {
+        // Block accent bar in the gutter left of the content.
+        let accent = match (first_start, last_start) {
+            (Some(f), Some(l)) if (row as usize) >= f => {
+                if (row as usize) >= l { BLOCK_RUNNING } else { BLOCK_DONE }
+            }
+            _ => BLOCK_IDLE,
+        };
+        queue!(
+            out,
+            cursor::MoveTo(x0.saturating_sub(BLOCK_GUTTER), y0 + row),
+            ResetColor,
+            SetAttribute(Attribute::Reset),
+            SetForegroundColor(rgb(accent)),
+            SetBackgroundColor(rgb(THEME_BG)),
+            Print("┃")
+        )
+        .map_err(|e| e.to_string())?;
         queue!(out, cursor::MoveTo(x0, y0 + row)).map_err(|e| e.to_string())?;
         let mut style: Option<StyleKey> = None;
         let mut text = String::new();
         for col in 0..width {
+            // Warp bolds the typed command on prompt lines.
+            let cmd_bold = starts.get(row as usize).copied().unwrap_or(false)
+                && prompt_command_col(&lines[row as usize])
+                    .is_some_and(|cc| (col as usize) >= cc);
             let cell = screen.cell(row, col);
             let (contents, key) = match cell {
                 Some(c) => {
                     let key = (
                         c.fgcolor(),
                         c.bgcolor(),
-                        c.bold(),
+                        c.bold() || cmd_bold,
                         c.italic(),
                         c.underline(),
                         c.dim(),
@@ -569,45 +678,117 @@ fn draw(app: &App, out: &mut impl Write) -> Result<(), String> {
     let crows = content_rows(rows);
     let (left_w, right_w) = content_layout(cols, app.agent.is_some());
 
-    queue!(out, cursor::Hide, terminal::Clear(terminal::ClearType::All))
-        .map_err(|e| e.to_string())?;
+    queue!(
+        out,
+        cursor::Hide,
+        SetBackgroundColor(rgb(THEME_BG)),
+        SetForegroundColor(rgb(THEME_FG)),
+        terminal::Clear(terminal::ClearType::All)
+    )
+    .map_err(|e| e.to_string())?;
 
-    // Header with tab titles.
-    let mut header = String::from(" warp-nano ");
-    for (i, tab) in app.tabs.iter().enumerate() {
-        let marker = if i == app.active && !app.agent_focus { "*" } else { "" };
-        header.push_str(&format!("[{}:{}]{} ", i + 1, tab.title, marker));
-    }
-    if app.agent.is_some() {
-        header.push_str(&format!("[agent]{} ", if app.agent_focus { "*" } else { "" }));
-    }
-    let header: String = header.chars().take(cols as usize).collect();
+    // Header: Warp-like pill tabs (active pill filled, inactive dim) + "+" affordance.
     queue!(
         out,
         cursor::MoveTo(0, 0),
         ResetColor,
         SetAttribute(Attribute::Reset),
-        SetAttribute(Attribute::Bold),
-        SetBackgroundColor(CtColor::AnsiValue(238)),
-        Print(header),
-        SetAttribute(Attribute::Reset),
-        ResetColor
+        SetBackgroundColor(rgb(THEME_BG))
     )
     .map_err(|e| e.to_string())?;
+    queue!(out, Print(" ")).map_err(|e| e.to_string())?;
+    let mut hx: u16 = 1;
+    let mut pills: Vec<(String, bool)> = app
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(i, tab)| (format!(" {}:{} ", i + 1, tab.title), i == app.active && !app.agent_focus))
+        .collect();
+    if app.agent.is_some() {
+        pills.push((" agent ".to_owned(), app.agent_focus));
+    }
+    for (label, active) in &pills {
+        let w = label.chars().count() as u16;
+        if hx + w > cols {
+            break;
+        }
+        queue!(out, cursor::MoveTo(hx, 0), SetAttribute(Attribute::Reset)).map_err(|e| e.to_string())?;
+        if *active {
+            queue!(
+                out,
+                SetAttribute(Attribute::Bold),
+                SetBackgroundColor(rgb(TAB_ACTIVE_BG)),
+                SetForegroundColor(rgb(THEME_FG))
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            queue!(
+                out,
+                SetBackgroundColor(rgb(THEME_BG)),
+                SetForegroundColor(rgb(THEME_DIM))
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        queue!(out, Print(label.as_str())).map_err(|e| e.to_string())?;
+        hx += w + 1;
+    }
+    if hx + 3 <= cols {
+        queue!(
+            out,
+            cursor::MoveTo(hx, 0),
+            SetAttribute(Attribute::Reset),
+            SetBackgroundColor(rgb(THEME_BG)),
+            SetForegroundColor(rgb(THEME_DIM)),
+            Print(" + ")
+        )
+        .map_err(|e| e.to_string())?;
+        hx += 3;
+    }
+    if app.agent.is_none() {
+        let hint = "F2 agent pane";
+        let hw = hint.chars().count() as u16;
+        if cols > hx + hw + 1 {
+            queue!(
+                out,
+                cursor::MoveTo(cols - hw - 1, 0),
+                SetAttribute(Attribute::Reset),
+                SetBackgroundColor(rgb(THEME_BG)),
+                SetForegroundColor(rgb(THEME_DIM)),
+                Print(hint)
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    queue!(out, ResetColor, SetAttribute(Attribute::Reset)).map_err(|e| e.to_string())?;
 
-    // Main pane.
+    // Main pane (content starts after the block gutter).
     if let Some(tab) = app.tabs.get(app.active) {
-        draw_pane(out, tab, 0, header_height(), left_w, crows)?;
+        draw_pane(out, tab, BLOCK_GUTTER, header_height(), term_width(left_w), crows)?;
     }
 
     // Agent pane with separator.
     if let Some(agent) = &app.agent {
         let sep_x = left_w;
         for row in 0..crows {
-            queue!(out, cursor::MoveTo(sep_x, header_height() + row), Print("│"))
-                .map_err(|e| e.to_string())?;
+            queue!(
+                out,
+                cursor::MoveTo(sep_x, header_height() + row),
+                ResetColor,
+                SetAttribute(Attribute::Reset),
+                SetForegroundColor(rgb(BLOCK_IDLE)),
+                SetBackgroundColor(rgb(THEME_BG)),
+                Print("│")
+            )
+            .map_err(|e| e.to_string())?;
         }
-        draw_pane(out, agent, left_w + 1, header_height(), right_w, crows)?;
+        draw_pane(
+            out,
+            agent,
+            left_w + 1 + BLOCK_GUTTER,
+            header_height(),
+            term_width(right_w),
+            crows,
+        )?;
     }
 
     // Footer with focused pane + hints.
@@ -622,15 +803,20 @@ fn draw(app: &App, out: &mut impl Write) -> Result<(), String> {
     let footer = format!(
         " {focused_name} · Ctrl+T new tab · Ctrl+W close · Alt+1-9 switch · F2 agent pane "
     );
-    let footer: String = footer.chars().take(cols as usize).collect();
+    let mut footer: String = footer.chars().take(cols as usize).collect();
+    while footer.chars().count() < cols as usize {
+        footer.push(' ');
+    }
     queue!(
         out,
         cursor::MoveTo(0, rows.saturating_sub(1)),
         ResetColor,
         SetAttribute(Attribute::Reset),
-        SetAttribute(Attribute::Dim),
+        SetBackgroundColor(rgb(BAR_BG)),
+        SetForegroundColor(rgb(THEME_DIM)),
         Print(footer),
-        SetAttribute(Attribute::Reset)
+        SetAttribute(Attribute::Reset),
+        ResetColor
     )
     .map_err(|e| e.to_string())?;
 
@@ -640,9 +826,9 @@ fn draw(app: &App, out: &mut impl Write) -> Result<(), String> {
         if !screen.hide_cursor() {
             let (crow, ccol) = screen.cursor_position();
             let (x_off, w) = if app.agent_focus && app.agent.is_some() {
-                (left_w + 1, right_w)
+                (left_w + 1 + BLOCK_GUTTER, term_width(right_w))
             } else {
-                (0, left_w)
+                (BLOCK_GUTTER, term_width(left_w))
             };
             let cx = x_off + ccol.min(w.saturating_sub(1));
             let cy = header_height() + crow.min(crows.saturating_sub(1));
@@ -667,6 +853,27 @@ mod tests {
         assert_eq!(content_layout(20, true), (20, 0)); // too narrow: no agent pane
         assert_eq!(content_rows(24), 22);
         assert_eq!(content_rows(1), 1);
+    }
+
+    #[test]
+    fn term_width_reserves_block_gutter() {
+        assert_eq!(term_width(80), 78);
+        assert_eq!(term_width(2), 1);
+        assert_eq!(term_width(0), 1);
+    }
+
+    #[test]
+    fn prompt_detection_for_blocks() {
+        // PowerShell: "PS C:\path>command" — command starts after "> ".
+        assert_eq!(prompt_command_col("PS C:\\> dir"), Some(8));
+        // Unix prompts.
+        assert!(is_prompt_start("user@host:~$ ls"));
+        assert_eq!(prompt_command_col("$ ls"), Some(2));
+        assert!(is_prompt_start("rahul@pc:~/proj$ cargo build"));
+        // Not prompts.
+        assert!(!is_prompt_start("$5 discount"));
+        assert!(!is_prompt_start("hello world"));
+        assert!(!is_prompt_start("total 42"));
     }
 
     #[test]
