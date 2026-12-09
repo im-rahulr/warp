@@ -25,6 +25,7 @@ mod client;
 mod control;
 mod discovery;
 mod proto;
+mod term;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -79,6 +80,7 @@ fn run() -> u8 {
             0
         }
         Some(WarpCommand::Ui) => run_ui(),
+        Some(WarpCommand::Term) => term::run(),
         None => {
             if !args.app.urls.is_empty() {
                 eprintln!(
@@ -366,6 +368,12 @@ pub enum WarpCommand {
 
     /// Launch a simple interactive terminal menu.
     Ui,
+
+    /// Launch the nano terminal environment (fullscreen TUI: shell tabs + agent pane).
+    ///
+    /// Keys inside: type to the shell, Ctrl+T new tab, Ctrl+W close tab,
+    /// Alt+1-9 switch tab, F2 toggle the agent pane (run `opencode`/`claude`/`codex` there).
+    Term,
 }
 
 /// Returns whether an argument requests one of Warp's hidden worker modes
@@ -607,6 +615,7 @@ fn run_ui() -> u8 {
         println!("4) Tab list");
         println!("5) Tab create");
         println!("6) Action list");
+        println!("7) Open terminal UI (fullscreen)");
         println!("0) Exit");
         print!("Select: ");
         let _ = std::io::stdout().flush();
@@ -615,6 +624,10 @@ fn run_ui() -> u8 {
         let choice = choice.trim();
         if choice == "0" || choice.eq_ignore_ascii_case("q") {
             break;
+        }
+        if choice == "7" {
+            let _ = term::run();
+            continue;
         }
         match ui_command(choice) {
             Some(parts) => {

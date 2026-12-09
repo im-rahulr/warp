@@ -39,6 +39,7 @@ fn no_args_prints_help() {
     assert!(text.contains("completions"), "help should list completions:\n{text}");
     assert!(text.contains("--warpctrl"), "help/about should mention --warpctrl:\n{text}");
     assert!(text.contains("--dump-debug-info"), "help should list dump flag:\n{text}");
+    assert!(text.contains("Launch the nano terminal environment"), "help should list term:\n{text}");
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -33,7 +33,8 @@ Upstream sources consulted (read-only): `warpdotdev/warp`
 | `warp --dump-debug-info` | Version/OS/arch/channel debug dump (flag form, as upstream) |
 | `warp dump-settings-schema [path]` | Settings JSON schema to stdout or file (subcommand form, as upstream) |
 | `warp --print-telemetry-events` | Prints `[]` (this CLI records no telemetry) |
-| `warp ui` | Simple interactive terminal menu (list instances, app ping/version, tab list/create, action list) driving the same warpctrl actions in the same window |
+| `warp ui` | Simple interactive terminal menu (list instances, app ping/version, tab list/create, action list, open terminal) driving the same warpctrl actions in the same window |
+| `warp term` | Fullscreen nano terminal environment: real shell PTYs in tabs (`Ctrl+T`/`Ctrl+W`/`Alt+1-9`), VT-grid rendering with colors, `F2` agent pane for external CLI agents (see below) |
 | `warp --version`, `warp --help`, `warp <cmd> --help` | clap help/version parity for the retained surface |
 | Hidden app/worker args | Still *parsed* (`--finish-update`, `--parent-pid`, `--parent-handle`, worker subcommands, server-URL overrides, `--api-key`, `--debug`) like upstream |
 
@@ -119,6 +120,20 @@ cargo build --release            # produces target/release/warp(.exe)
 ./target/release/warp dump-settings-schema > schema.json
 ```
 
+## Nano terminal (`warp term`)
+
+A Warp-like terminal, nano-style: fullscreen TUI in your current terminal
+window, each tab a real shell on a PTY (ConPTY on Windows — `pwsh` →
+`powershell` → `cmd`; `$SHELL` on Unix), VT100 grid rendering with ANSI
+colors. Keys: type/ergo to the shell, `Ctrl+T` new tab, `Ctrl+W` close tab,
+`Alt+1..9` switch, `F2` toggles the **agent pane** — a second shell pane
+where you run an external agent CLI (`opencode`, `claude`, `codex`, …)
+interactively. Exits when the last tab's shell exits.
+
+Deliberate cuts vs Warp: text-grid rendering (no GPU), no command-block
+parsing (the shell owns its prompt), no split panes beyond the agent pane,
+no mouse, no account/cloud features.
+
 ## Development
 
 ```bash
@@ -139,6 +154,8 @@ cargo test
 Layout: `src/main.rs` (dispatch + warp parser) · `src/control.rs`
 (warpctrl clap tree + command mapping + output) · `src/client.rs`
 (broker + loopback HTTP) · `src/discovery.rs` (records/selection) ·
-`src/proto.rs` (envelopes/params/errors) · `src/catalog.rs` (84 actions).
-Dependencies: `clap`, `clap_complete`, `serde`, `serde_json` — no async
-runtime, no reqwest/chrono/uuid/thiserror (hand-rolled std equivalents).
+`src/proto.rs` (envelopes/params/errors) · `src/catalog.rs` (84 actions) ·
+`src/term.rs` (PTY tabs + agent pane TUI).
+Dependencies: `clap`, `clap_complete`, `serde`, `serde_json` for the CLI;
+`crossterm`, `portable-pty`, `vt100` for the terminal — no async runtime,
+no reqwest/chrono/uuid/thiserror (hand-rolled std equivalents).
