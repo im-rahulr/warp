@@ -33,6 +33,7 @@ Upstream sources consulted (read-only): `warpdotdev/warp`
 | `warp --dump-debug-info` | Version/OS/arch/channel debug dump (flag form, as upstream) |
 | `warp dump-settings-schema [path]` | Settings JSON schema to stdout or file (subcommand form, as upstream) |
 | `warp --print-telemetry-events` | Prints `[]` (this CLI records no telemetry) |
+| `warp ui` | Simple interactive terminal menu (list instances, app ping/version, tab list/create, action list) driving the same warpctrl actions in the same window |
 | `warp --version`, `warp --help`, `warp <cmd> --help` | clap help/version parity for the retained surface |
 | Hidden app/worker args | Still *parsed* (`--finish-update`, `--parent-pid`, `--parent-handle`, worker subcommands, server-URL overrides, `--api-key`, `--debug`) like upstream |
 
@@ -107,6 +108,9 @@ cargo build --release            # produces target/release/warp(.exe)
 ./target/release/warp --warpctrl --output-format json app ping
 
 # Or symlink/copy the binary as `warpctrl` and drop the flag.
+
+# Interactive terminal menu:
+./target/release/warp ui
 
 # Main CLI surface:
 ./target/release/warp --help

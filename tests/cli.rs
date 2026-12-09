@@ -177,3 +177,38 @@ fn unknown_flag_is_clap_error() {
     let (out, _) = run("bad-flag", &["--definitely-not-a-flag"]);
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn interactive_ui_menu_runs_actions_and_exits() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let dir = temp_discovery_dir("ui");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_warp"))
+        .arg("ui")
+        .env("WARP_LOCAL_CONTROL_DISCOVERY_DIR", &dir)
+        .env("WARP_CHANNEL", "warp-oss")
+        .env_remove("WARP_OUTPUT_FORMAT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn warp ui");
+    // Choice 1 = instance list (empty here), then 0 = exit.
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"1\n0\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("warp-nano interactive UI"), "menu header:\n{text}");
+    assert!(text.contains("1) List instances"), "menu options:\n{text}");
+    assert!(
+        text.contains("No running Warp instances with local control were found."),
+        "ui action output:\n{text}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -78,6 +78,7 @@ fn run() -> u8 {
             println!("[]");
             0
         }
+        Some(WarpCommand::Ui) => run_ui(),
         None => {
             if !args.app.urls.is_empty() {
                 eprintln!(
@@ -362,6 +363,9 @@ pub enum WarpCommand {
     /// Print telemetry events in production and exit.
     #[clap(long_flag = "print-telemetry-events", hide = true)]
     PrintTelemetryEvents,
+
+    /// Launch a simple interactive terminal menu.
+    Ui,
 }
 
 /// Returns whether an argument requests one of Warp's hidden worker modes
@@ -568,4 +572,79 @@ fn first_oz_subcommand() -> Option<String> {
             .then(|| text.to_owned());
     }
     None
+}
+
+// ------------------------------------------------------------ interactive UI
+
+/// Maps a menu choice to a warpctrl argv (argv0 first). `None` = invalid.
+fn ui_command(choice: &str) -> Option<Vec<&'static str>> {
+    match choice {
+        "1" => Some(vec!["warpctrl", "instance", "list"]),
+        "2" => Some(vec!["warpctrl", "app", "ping"]),
+        "3" => Some(vec!["warpctrl", "app", "version"]),
+        "4" => Some(vec!["warpctrl", "tab", "list"]),
+        "5" => Some(vec!["warpctrl", "tab", "create"]),
+        "6" => Some(vec!["warpctrl", "action", "list"]),
+        _ => None,
+    }
+}
+
+/// Simple interactive terminal menu over the warpctrl actions. This is a
+/// text UI in the same terminal window (no separate screen/GUI): it loops
+/// prompt -> action -> output until you choose Exit or close input (EOF).
+fn run_ui() -> u8 {
+    use std::io::{BufRead as _, Write as _};
+
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+    println!("warp-nano interactive UI");
+    println!("Controls a running Warp app. Type a number, then press Enter. 0 or q quits.");
+    loop {
+        println!();
+        println!("1) List instances");
+        println!("2) App ping");
+        println!("3) App version");
+        println!("4) Tab list");
+        println!("5) Tab create");
+        println!("6) Action list");
+        println!("0) Exit");
+        print!("Select: ");
+        let _ = std::io::stdout().flush();
+
+        let Some(Ok(choice)) = lines.next() else { break };
+        let choice = choice.trim();
+        if choice == "0" || choice.eq_ignore_ascii_case("q") {
+            break;
+        }
+        match ui_command(choice) {
+            Some(parts) => {
+                let argv: Vec<std::ffi::OsString> =
+                    parts.iter().map(std::ffi::OsString::from).collect();
+                match ControlArgs::try_parse_from(argv, "warpctrl") {
+                    Ok(args) => {
+                        let _ = control::run(args, &channel());
+                    }
+                    Err(err) => {
+                        let _ = err.print();
+                    }
+                }
+            }
+            None => println!("Invalid choice: {choice}"),
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_menu_mapping() {
+        assert_eq!(ui_command("1").unwrap(), vec!["warpctrl", "instance", "list"]);
+        assert_eq!(ui_command("5").unwrap(), vec!["warpctrl", "tab", "create"]);
+        assert!(ui_command("0").is_none());
+        assert!(ui_command("x").is_none());
+        assert!(ui_command("").is_none());
+    }
 }
