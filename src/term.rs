@@ -17,7 +17,7 @@
 //! parsing (the shell prompt is whatever the shell prints), no split
 //! panes beyond the agent pane, no mouse, no Warp account/server features.
 
-use std::io::{Read as _, Write};
+use std::io::{BufRead as _, Read as _, Write};
 use std::num::NonZeroU16;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
@@ -322,6 +322,15 @@ struct App {
     status_branch: String,
     /// Welcome overlay lines drawn over blank rows of the main pane.
     home_lines: Vec<OverlayLine>,
+    /// OpenCode backend chat state (right pane transcript).
+    chat_active: bool,
+    chat_visible: bool,
+    chat_lines: Vec<ChatLine>,
+    chat_scroll: usize,
+    backend_busy: bool,
+    opencode_session: Option<String>,
+    chat_tx: Sender<ChatEvent>,
+    chat_rx: Receiver<ChatEvent>,
     rx: Receiver<(u64, Bytes)>,
     next_id: u64,
 }
@@ -499,6 +508,154 @@ enum PromptDest {
     Agent(String),
 }
 
+/// One logical line of the agent chat transcript (right pane).
+#[derive(Debug, Clone, PartialEq)]
+enum ChatLine {
+    User(String),
+    Assistant(String),
+    System(String),
+}
+
+/// Events streamed from the OpenCode backend worker thread.
+#[derive(Debug, Clone, PartialEq)]
+enum ChatEvent {
+    Text(String),
+    Tool(String),
+    System(String),
+    Session(String),
+    Done { ok: bool, msg: String },
+}
+
+/// Parses one `opencode run --format json` NDJSON line into chat events.
+/// Verified against opencode v2.4.5 output shapes.
+fn parse_opencode_events(line: &str) -> Vec<ChatEvent> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return Vec::new() };
+    let mut out = Vec::new();
+    if let Some(sid) = v.get("sessionID").and_then(|x| x.as_str()) {
+        out.push(ChatEvent::Session(sid.to_owned()));
+    }
+    match v.get("type").and_then(|x| x.as_str()) {
+        Some("text") => {
+            if let Some(t) = v.pointer("/part/text").and_then(|x| x.as_str()) {
+                out.push(ChatEvent::Text(t.to_owned()));
+            }
+        }
+        Some("tool_use") => {
+            let name = v.pointer("/part/tool").and_then(|x| x.as_str()).unwrap_or("tool");
+            out.push(ChatEvent::Tool(name.to_owned()));
+        }
+        Some("error") => {
+            let msg = v
+                .pointer("/error/data/message")
+                .or_else(|| v.pointer("/error/message"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("opencode error");
+            out.push(ChatEvent::System(format!("error: {msg}")));
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Runs one OpenCode turn (`opencode run --format json …`) on a thread and
+/// streams parsed events back. Session is resumed when known, so the
+/// conversation continues across prompt-box messages. Backend binary and
+/// model are overridable via `WARP_NANO_OPENCODE_BIN` / `WARP_NANO_MODEL`.
+fn spawn_opencode_turn(
+    text: String,
+    session: Option<String>,
+    cwd: std::path::PathBuf,
+    tx: Sender<ChatEvent>,
+) {
+    thread::spawn(move || {
+        let bin = std::env::var("WARP_NANO_OPENCODE_BIN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "opencode".to_owned());
+        let mut args: Vec<String> = vec!["run".into(), "--format".into(), "json".into()];
+        if let Some(s) = &session {
+            args.push("--session".into());
+            args.push(s.clone());
+        }
+        if let Ok(m) = std::env::var("WARP_NANO_MODEL") {
+            if !m.trim().is_empty() {
+                args.push("--model".into());
+                args.push(m);
+            }
+        }
+        args.push(text);
+        let mut child = match std::process::Command::new(&bin)
+            .args(&args)
+            .current_dir(&cwd)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tx.send(ChatEvent::System(format!(
+                    "failed to start {bin}: {e} — is OpenCode installed and on PATH?"
+                )));
+                let _ = tx.send(ChatEvent::Done { ok: false, msg: String::new() });
+                return;
+            }
+        };
+        let stderr_handle = child.stderr.take().map(|mut se| {
+            thread::spawn(move || {
+                let mut s = String::new();
+                let _ = se.read_to_string(&mut s);
+                s
+            })
+        });
+        let stdout = child.stdout.take().expect("stdout piped");
+        let reader = std::io::BufReader::new(stdout);
+        let mut sent_session = false;
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            if serde_json::from_str::<serde_json::Value>(&line).is_err() {
+                let t = line.trim();
+                if !t.is_empty() {
+                    let _ = tx.send(ChatEvent::Text(t.to_owned()));
+                }
+                continue;
+            }
+            for ev in parse_opencode_events(&line) {
+                match ev {
+                    ChatEvent::Session(id) => {
+                        if !sent_session {
+                            sent_session = true;
+                            let _ = tx.send(ChatEvent::Session(id));
+                        }
+                    }
+                    other => {
+                        let _ = tx.send(other);
+                    }
+                }
+            }
+        }
+        let status = child.wait();
+        let stderr_text = stderr_handle
+            .map(|h| h.join().unwrap_or_default())
+            .unwrap_or_default();
+        let ok = matches!(&status, Ok(s) if s.success());
+        let msg = if ok {
+            String::new()
+        } else {
+            let tail: String = stderr_text.trim().chars().rev().take(400).collect::<String>()
+                .chars().rev().collect();
+            if tail.is_empty() {
+                match &status {
+                    Ok(s) => format!("opencode exited ({s})"),
+                    Err(e) => format!("opencode wait failed: {e}"),
+                }
+            } else {
+                tail
+            }
+        };
+        let _ = tx.send(ChatEvent::Done { ok, msg });
+    });
+}
+
 fn classify_prompt(line: &str) -> Option<PromptDest> {
     let line = line.trim();
     if line.is_empty() {
@@ -517,6 +674,11 @@ fn classify_prompt(line: &str) -> Option<PromptDest> {
 }
 
 impl App {
+    /// Whether the right pane is shown (agent shell, or active chat).
+    fn right_shown(&self) -> bool {
+        self.agent.is_some() || (self.chat_active && self.chat_visible)
+    }
+
     fn focused(&self) -> Option<&ShellTab> {
         if self.agent_focus {
             self.agent.as_ref()
@@ -542,8 +704,8 @@ impl App {
 
     fn spawn_tab(&mut self, tx: &Sender<(u64, Bytes)>, title: Option<&str>) -> Result<(), String> {
         let (cols, rows) = terminal::size().unwrap_or((80, 24));
-        let (left_w, _) = content_layout(cols, self.agent.is_some() || self.agent_focus);
-        let cols = if self.agent.is_some() { left_w } else { cols };
+        let (left_w, _) = content_layout(cols, self.right_shown());
+        let cols = if self.right_shown() { left_w } else { cols };
         let rows = content_rows(rows);
         let id = self.next_id;
         self.next_id += 1;
@@ -566,10 +728,9 @@ impl App {
         Ok(())
     }
 
-    /// Submits the prompt-bar buffer: `!cmd` to the active shell tab,
-    /// anything else to the agent pane (spawning it on first use — type
-    /// e.g. `opencode` there first to start your agent CLI).
-    fn send_prompt(&mut self, tx: &Sender<(u64, Bytes)>) {
+    /// Submits the prompt-box buffer: `!cmd` runs in the active shell tab,
+    /// anything else goes to the OpenCode backend (chat pane, right side).
+    fn send_prompt(&mut self) {
         let line = std::mem::take(&mut self.prompt);
         let Some(dest) = classify_prompt(&line) else { return };
         match dest {
@@ -580,21 +741,30 @@ impl App {
                     let _ = tab.writer.flush();
                 }
             }
-            PromptDest::Agent(text) => {
-                if self.agent.is_none() {
-                    if self.spawn_agent(tx).is_err() {
-                        return;
-                    }
-                    let (cols, rows) = terminal::size().unwrap_or((80, 24));
-                    self.resize_all(cols, rows);
-                }
-                if let Some(agent) = &mut self.agent {
-                    let _ = agent.writer.write_all(text.as_bytes());
-                    let _ = agent.writer.write_all(b"\r");
-                    let _ = agent.writer.flush();
-                }
-            }
+            PromptDest::Agent(text) => self.start_backend_turn(text),
         }
+    }
+
+    /// Starts one OpenCode backend turn for a prompt-box message. The
+    /// reply streams into the right-hand chat pane; the session is resumed
+    /// across turns. One turn at a time.
+    fn start_backend_turn(&mut self, text: String) {
+        if self.backend_busy {
+            self.chat_lines
+                .push(ChatLine::System("agent is busy — wait for the reply…".into()));
+            return;
+        }
+        self.chat_active = true;
+        self.chat_visible = true;
+        self.chat_scroll = 0;
+        self.chat_lines.push(ChatLine::User(text.clone()));
+        self.backend_busy = true;
+        let tx = self.chat_tx.clone();
+        let session = self.opencode_session.clone();
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        spawn_opencode_turn(text, session, cwd, tx);
+        let (cols, rows) = terminal::size().unwrap_or((80, 24));
+        self.resize_all(cols, rows);
     }
 
     /// Removes exited shells. Returns true if the app should quit
@@ -638,7 +808,7 @@ impl App {
 
     fn resize_all(&mut self, cols: u16, rows: u16) {
         let crows = content_rows(rows);
-        let (left_w, right_w) = content_layout(cols, self.agent.is_some());
+        let (left_w, right_w) = content_layout(cols, self.right_shown());
         for tab in &mut self.tabs {
             tab.resize(term_width(left_w), crows);
         }
@@ -653,6 +823,7 @@ impl App {
 /// Runs the fullscreen nano terminal. Returns the process exit code.
 pub fn run() -> u8 {
     let (tx, rx): OutputChannel = channel();
+    let (chat_tx, chat_rx) = channel::<ChatEvent>();
     let mut app = App {
         tabs: Vec::new(),
         active: 0,
@@ -663,10 +834,18 @@ pub fn run() -> u8 {
         agent_label: std::env::var("WARP_NANO_AGENT_CMD")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "external agent".to_owned()),
+            .unwrap_or_else(|| "opencode".to_owned()),
         status_cwd: short_cwd(),
         status_branch: git_branch(),
         home_lines: build_home_lines(),
+        chat_active: false,
+        chat_visible: true,
+        chat_lines: Vec::new(),
+        chat_scroll: 0,
+        backend_busy: false,
+        opencode_session: None,
+        chat_tx,
+        chat_rx,
         rx,
         next_id: 1,
     };
@@ -710,6 +889,40 @@ fn run_loop(app: &mut App, tx: &Sender<(u64, Bytes)>) -> Result<(), String> {
                 tab.parser.process(&bytes);
                 dirty = true;
             }
+        }
+
+        // Drain OpenCode backend chat events.
+        while let Ok(ev) = app.chat_rx.try_recv() {
+            match ev {
+                ChatEvent::Text(t) => {
+                    if matches!(app.chat_lines.last(), Some(ChatLine::Assistant(_))) {
+                        if let Some(ChatLine::Assistant(last)) = app.chat_lines.last_mut() {
+                            last.push_str(&t);
+                        }
+                    } else {
+                        app.chat_lines.push(ChatLine::Assistant(t));
+                    }
+                    app.chat_scroll = 0;
+                }
+                ChatEvent::Tool(name) => {
+                    app.chat_lines.push(ChatLine::System(format!("⚙ {name}")));
+                }
+                ChatEvent::System(s) => {
+                    let s = s.trim();
+                    if !s.is_empty() {
+                        let joined = s.lines().take(3).collect::<Vec<_>>().join(" ");
+                        app.chat_lines.push(ChatLine::System(joined));
+                    }
+                }
+                ChatEvent::Session(id) => app.opencode_session = Some(id),
+                ChatEvent::Done { ok, msg } => {
+                    app.backend_busy = false;
+                    if !ok && !msg.trim().is_empty() {
+                        app.chat_lines.push(ChatLine::System(msg.trim().to_owned()));
+                    }
+                }
+            }
+            dirty = true;
         }
 
         if app.reap_exited() {
@@ -771,10 +984,18 @@ fn handle_key(app: &mut App, tx: &Sender<(u64, Bytes)>, key: &KeyEvent) -> bool 
         }
     }
     if key.code == KeyCode::F(2) {
-        if app.agent.is_none() {
-            match app.spawn_agent(tx) {
-                Ok(()) => app.agent_focus = true,
-                Err(_) => {}
+        if app.chat_active {
+            // Chat pane: F2 focuses it (for paging), F2 again hides it.
+            if app.agent_focus {
+                app.agent_focus = false;
+                app.chat_visible = false;
+            } else {
+                app.chat_visible = true;
+                app.agent_focus = true;
+            }
+        } else if app.agent.is_none() {
+            if app.spawn_agent(tx).is_ok() {
+                app.agent_focus = true;
             }
         } else {
             app.agent_focus = !app.agent_focus;
@@ -799,7 +1020,7 @@ fn handle_key(app: &mut App, tx: &Sender<(u64, Bytes)>, key: &KeyEvent) -> bool 
             return false;
         }
         match key.code {
-            KeyCode::Enter => app.send_prompt(tx),
+            KeyCode::Enter => app.send_prompt(),
             KeyCode::Esc => app.prompt_focus = false,
             KeyCode::Backspace => {
                 app.prompt.pop();
@@ -813,6 +1034,25 @@ fn handle_key(app: &mut App, tx: &Sender<(u64, Bytes)>, key: &KeyEvent) -> bool 
             _ => {}
         }
         return app.reap_exited();
+    }
+
+    // Chat transcript paging; the chat pane itself is display-only
+    // (talk to the agent via the Ctrl+P prompt box).
+    if app.chat_active {
+        match key.code {
+            KeyCode::PageUp => {
+                app.chat_scroll = app.chat_scroll.saturating_add(3);
+                return false;
+            }
+            KeyCode::PageDown => {
+                app.chat_scroll = app.chat_scroll.saturating_sub(3);
+                return false;
+            }
+            _ => {}
+        }
+        if app.agent_focus {
+            return false;
+        }
     }
 
     if let Some(bytes) = encode_key(key) {
@@ -1044,10 +1284,187 @@ fn draw_pane(
     Ok(())
 }
 
+/// Greedy word-wrap `text` under `prefix` (continuation lines are indented
+/// by the prefix width). Hard newlines in `text` become new visual lines.
+fn wrap_prefixed(prefix: &str, text: &str, width: usize) -> Vec<String> {
+    let width = width.max(4);
+    let cont = " ".repeat(prefix.chars().count());
+    let mut out: Vec<String> = Vec::new();
+    let hard_lines: Vec<&str> = if text.is_empty() { vec![""] } else { text.lines().collect() };
+    for (li, hard) in hard_lines.iter().enumerate() {
+        let first_prefix: &str = if li == 0 { prefix } else { &cont };
+        let mut cur = first_prefix.to_owned();
+        let mut cur_len = cur.chars().count();
+        let mut has_word = false;
+        if hard.split_whitespace().next().is_none() {
+            out.push(cur.trim_end().to_owned());
+            continue;
+        }
+        for word in hard.split_whitespace() {
+            let ww = word.chars().count();
+            if has_word && cur_len + 1 + ww > width {
+                out.push(std::mem::take(&mut cur));
+                cur = cont.clone();
+                cur_len = cur.chars().count();
+                has_word = false;
+            }
+            if has_word {
+                cur.push(' ');
+                cur_len += 1;
+            }
+            // Hard-split words longer than a whole line.
+            let mut rest = word;
+            while cur_len + rest.chars().count() > width {
+                let take = width.saturating_sub(cur_len);
+                if take == 0 {
+                    out.push(std::mem::take(&mut cur));
+                    cur = cont.clone();
+                    cur_len = cur.chars().count();
+                    continue;
+                }
+                let split_at = rest
+                    .char_indices()
+                    .nth(take)
+                    .map(|(i, _)| i)
+                    .unwrap_or(rest.len());
+                cur.push_str(&rest[..split_at]);
+                out.push(std::mem::take(&mut cur));
+                cur = cont.clone();
+                cur_len = cur.chars().count();
+                rest = &rest[split_at..];
+                if rest.is_empty() {
+                    break;
+                }
+            }
+            if !rest.is_empty() {
+                cur.push_str(rest);
+                cur_len += rest.chars().count();
+                has_word = true;
+            }
+            let _ = ww;
+        }
+        out.push(cur);
+    }
+    out
+}
+
+/// Draws the OpenCode chat transcript into the right pane.
+fn draw_chat(
+    out: &mut impl Write,
+    app: &App,
+    x0: u16,
+    y0: u16,
+    width: u16,
+    height: u16,
+) -> Result<(), String> {
+    for row in 0..height {
+        queue!(
+            out,
+            cursor::MoveTo(x0, y0 + row),
+            ResetColor,
+            SetAttribute(Attribute::Reset),
+            SetBackgroundColor(rgb(THEME_BG)),
+            SetForegroundColor(rgb(THEME_FG)),
+            Print(" ".repeat(width as usize))
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let mut visual: Vec<(String, u8)> = Vec::new();
+    for line in &app.chat_lines {
+        match line {
+            ChatLine::User(t) => {
+                for w in wrap_prefixed("❯ ", t, width as usize) {
+                    visual.push((w, 0));
+                }
+            }
+            ChatLine::Assistant(t) => {
+                for w in wrap_prefixed("", t, width as usize) {
+                    visual.push((w, 1));
+                }
+            }
+            ChatLine::System(t) => {
+                for w in wrap_prefixed("· ", t, width as usize) {
+                    visual.push((w, 2));
+                }
+            }
+        }
+        visual.push((String::new(), 2));
+    }
+    if app.backend_busy {
+        visual.push(("thinking…".into(), 2));
+    }
+    if visual.is_empty() {
+        visual.push(("Ask the agent in the prompt box (Ctrl+P).".into(), 2));
+    }
+    let total = visual.len();
+    let h = height as usize;
+    let start = total.saturating_sub(h + app.chat_scroll);
+    for (i, (text, kind)) in visual.iter().skip(start).take(h).enumerate() {
+        queue!(out, cursor::MoveTo(x0, y0 + i as u16)).map_err(|e| e.to_string())?;
+        match kind {
+            0 => {
+                if let Some(rest) = text.strip_prefix("❯ ") {
+                    queue!(
+                        out,
+                        ResetColor,
+                        SetAttribute(Attribute::Reset),
+                        SetAttribute(Attribute::Bold),
+                        SetForegroundColor(rgb(BLOCK_RUNNING)),
+                        SetBackgroundColor(rgb(THEME_BG)),
+                        Print("❯ ")
+                    )
+                    .map_err(|e| e.to_string())?;
+                    queue!(
+                        out,
+                        SetForegroundColor(rgb(THEME_FG)),
+                        Print(rest)
+                    )
+                    .map_err(|e| e.to_string())?;
+                } else {
+                    queue!(
+                        out,
+                        ResetColor,
+                        SetAttribute(Attribute::Reset),
+                        SetAttribute(Attribute::Bold),
+                        SetForegroundColor(rgb(THEME_FG)),
+                        SetBackgroundColor(rgb(THEME_BG)),
+                        Print(text.as_str())
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            1 => {
+                queue!(
+                    out,
+                    ResetColor,
+                    SetAttribute(Attribute::Reset),
+                    SetForegroundColor(rgb(THEME_FG)),
+                    SetBackgroundColor(rgb(THEME_BG)),
+                    Print(text.as_str())
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            _ => {
+                queue!(
+                    out,
+                    ResetColor,
+                    SetAttribute(Attribute::Reset),
+                    SetForegroundColor(rgb(THEME_DIM)),
+                    SetBackgroundColor(rgb(THEME_BG)),
+                    Print(text.as_str())
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        queue!(out, ResetColor, SetAttribute(Attribute::Reset)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn draw(app: &App, out: &mut impl Write) -> Result<(), String> {
     let (cols, rows) = terminal::size().unwrap_or((80, 24));
     let crows = content_rows(rows);
-    let (left_w, right_w) = content_layout(cols, app.agent.is_some());
+    let (left_w, right_w) = content_layout(cols, app.right_shown());
 
     queue!(
         out,
@@ -1145,8 +1562,8 @@ fn draw(app: &App, out: &mut impl Write) -> Result<(), String> {
         )?;
     }
 
-    // Agent pane with separator.
-    if let Some(agent) = &app.agent {
+    // Right pane: OpenCode chat transcript when active, else agent shell.
+    if app.right_shown() {
         let sep_x = left_w;
         for row in 0..crows {
             queue!(
@@ -1160,15 +1577,26 @@ fn draw(app: &App, out: &mut impl Write) -> Result<(), String> {
             )
             .map_err(|e| e.to_string())?;
         }
-        draw_pane(
-            out,
-            agent,
-            left_w + 1 + BLOCK_GUTTER,
-            header_height(),
-            term_width(right_w),
-            crows,
-            None,
-        )?;
+        if app.chat_active && app.chat_visible {
+            draw_chat(
+                out,
+                app,
+                left_w + 1 + BLOCK_GUTTER,
+                header_height(),
+                term_width(right_w),
+                crows,
+            )?;
+        } else if let Some(agent) = &app.agent {
+            draw_pane(
+                out,
+                agent,
+                left_w + 1 + BLOCK_GUTTER,
+                header_height(),
+                term_width(right_w),
+                crows,
+                None,
+            )?;
+        }
     }
 
     // Prompt box: bordered input at the bottom (Warp Agent CLI-like).
@@ -1286,7 +1714,7 @@ fn draw(app: &App, out: &mut impl Write) -> Result<(), String> {
         let shown_len = app.prompt.chars().count().min(avail);
         let cx = text_x + shown_len as u16;
         queue!(out, cursor::MoveTo(cx, box_y + 1), cursor::Show).map_err(|e| e.to_string())?;
-    } else if let Some(tab) = app.focused() {
+    } else if let Some(tab) = if app.chat_active && app.agent_focus { None } else { app.focused() } {
         let screen = tab.parser.screen();
         if !screen.hide_cursor() {
             let (crow, ccol) = screen.cursor_position();
@@ -1383,6 +1811,42 @@ mod tests {
         assert_eq!(count_skills_in(&dir), 2);
         assert_eq!(count_skills_in(&dir.join("missing")), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opencode_event_parsing() {
+        // Real shapes from `opencode run --format json` (v2.4.5).
+        let e = parse_opencode_events(
+            r#"{"type":"step_start","timestamp":1,"sessionID":"ses_1","part":{"id":"p1","sessionID":"ses_1","type":"step-start"}}"#,
+        );
+        assert_eq!(e, vec![ChatEvent::Session("ses_1".into())]);
+        let e = parse_opencode_events(
+            r#"{"type":"text","timestamp":2,"sessionID":"ses_1","part":{"type":"text","text":"Hi there!"}}"#,
+        );
+        assert!(e.contains(&ChatEvent::Session("ses_1".into())));
+        assert!(e.contains(&ChatEvent::Text("Hi there!".into())));
+        let e = parse_opencode_events(
+            r#"{"type":"tool_use","sessionID":"ses_1","part":{"type":"tool","tool":"bash"}}"#,
+        );
+        assert!(e.contains(&ChatEvent::Tool("bash".into())));
+        let e = parse_opencode_events(
+            r#"{"type":"error","sessionID":"ses_1","error":{"name":"Unknown","data":{"message":"boom"}}}"#,
+        );
+        assert!(e.iter().any(|x| matches!(x, ChatEvent::System(s) if s.contains("boom"))));
+        assert!(parse_opencode_events("not json").is_empty());
+        assert!(parse_opencode_events(r#"{"type":"step_finish","part":{"type":"step-finish"}}"#)
+            .is_empty());
+    }
+
+    #[test]
+    fn chat_text_wrapping() {
+        assert_eq!(wrap_prefixed("❯ ", "hello world", 40), vec!["❯ hello world"]);
+        let w = wrap_prefixed("", "one two three four", 9);
+        assert_eq!(w, vec!["one two", "three", "four"]);
+        let w = wrap_prefixed("❯ ", "abcdefghij", 6);
+        assert!(w.iter().all(|l| l.chars().count() <= 6), "{w:?}");
+        assert_eq!(wrap_prefixed("", "a\nb", 40), vec!["a", "b"]);
+        assert_eq!(wrap_prefixed("❯ ", "", 40), vec!["❯"]);
     }
 
     #[test]

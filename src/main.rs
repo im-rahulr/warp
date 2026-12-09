@@ -372,8 +372,9 @@ pub enum WarpCommand {
     /// Launch the nano terminal environment (fullscreen TUI: shell tabs + agent pane).
     ///
     /// Keys inside: type to the shell, Ctrl+T new tab, Ctrl+W close tab,
-    /// Alt+1-9 switch tab, F2 toggle the agent pane (run `opencode`/`claude`/`codex` there),
-    /// Ctrl+P focus the bottom prompt box (Enter sends to the agent pane; prefix `!` runs in the shell tab).
+    /// Alt+1-9 switch tab, F2 toggle the right pane, Ctrl+P focus the bottom
+    /// prompt box (Enter sends to the OpenCode CLI backend, streamed into the
+    /// chat pane; prefix `!` runs in the shell tab).
     Term,
 }
 

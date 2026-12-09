@@ -132,8 +132,11 @@ prompt detection). Keys: type to the shell, `Ctrl+T` new tab, `Ctrl+W` close tab
 where you run an external agent CLI (`opencode`, `claude`, `codex`, …)
 interactively. The bordered **prompt box** at the bottom (like Warp Agent
 CLI) is the chat input: `Ctrl+P`/`F3` focuses it, type your message, Enter
-sends it to the agent pane (type `opencode` there first to start your agent
-CLI), a leading `!` runs the line in the active shell tab instead, `Esc`
+sends it to the **OpenCode CLI backend** (`opencode run --format json`,
+session resumed across turns) and streams the reply into the right-hand
+chat pane — Warp-like frontend, OpenCode backend. Override the binary/model
+with `WARP_NANO_OPENCODE_BIN` / `WARP_NANO_MODEL`. A leading `!` runs the
+line in the active shell tab instead, `Esc`
 returns focus to the shell. On a fresh tab the welcome overlay shows
 project path, AGENTS.md/skills status, and MCP status over blank rows.
 Exits when the last tab's shell exits.
