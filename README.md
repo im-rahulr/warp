@@ -34,7 +34,7 @@ Upstream sources consulted (read-only): `warpdotdev/warp`
 | `warp dump-settings-schema [path]` | Settings JSON schema to stdout or file (subcommand form, as upstream) |
 | `warp --print-telemetry-events` | Prints `[]` (this CLI records no telemetry) |
 | `warp ui` | Simple interactive terminal menu (list instances, app ping/version, tab list/create, action list, open terminal) driving the same warpctrl actions in the same window |
-| `warp term` | Fullscreen nano terminal environment: real shell PTYs in tabs (`Ctrl+T`/`Ctrl+W`/`Alt+1-9`), VT-grid rendering with colors, `F2` agent pane for external CLI agents (see below) |
+| `warp term` | Fullscreen nano terminal environment: one real shell PTY, VT-grid rendering with colors, `F2` agent view for the OpenCode backend (see below) |
 | `warp --version`, `warp --help`, `warp <cmd> --help` | clap help/version parity for the retained surface |
 | Hidden app/worker args | Still *parsed* (`--finish-update`, `--parent-pid`, `--parent-handle`, worker subcommands, server-URL overrides, `--api-key`, `--debug`) like upstream |
 
@@ -123,28 +123,60 @@ cargo build --release            # produces target/release/warp(.exe)
 ## Nano terminal (`warp term`)
 
 A Warp-like terminal, nano-style: fullscreen TUI in your current terminal
-window, each tab a real shell on a PTY (ConPTY on Windows — `pwsh` →
+window, one real shell on a PTY (ConPTY on Windows — `pwsh` →
 `powershell` → `cmd`; `$SHELL` on Unix), VT100 grid rendering with ANSI
-colors, Warp-like dark theme with pill tabs and command-block accent bars
-(green = finished block, blue = running; bold typed commands, heuristic
-prompt detection). Keys: type to the shell, `Ctrl+T` new tab, `Ctrl+W` close tab,
-`Alt+1..9` switch, `F2` toggles the **agent pane** — a second shell pane
-where you run an external agent CLI (`opencode`, `claude`, `codex`, …)
-interactively. The bordered **prompt box** at the bottom (like Warp Agent
-CLI) is the chat input: `Ctrl+P`/`F3` focuses it, type your message, Enter
-sends it to the **OpenCode CLI backend** (`opencode run --format json`,
-session resumed across turns) and streams the reply into the right-hand
-chat pane — Warp-like frontend, OpenCode backend. Override the binary/model
-with `WARP_NANO_OPENCODE_BIN` / `WARP_NANO_MODEL`. A leading `!` runs the
-line in the active shell tab instead, `Esc`
-returns focus to the shell. On a fresh tab the welcome overlay shows
-project path, AGENTS.md/skills status, and MCP status over blank rows.
-Exits when the last tab's shell exits.
+colors, in the **OG Warp Dark** theme (see `src/theme.rs`: upstream's
+`dark_theme()` — bg `#050505`, fg `#FFFFFF`, accent `#19AAD8` — plus its
+`surface_1..4`/text-opacity ramp and `DARK_MODE_*` ANSI palettes, which
+indexed ANSI colors are remapped through), with command-block accent bars
+(theme accent = running block, hint grey = finished block; bold typed
+commands, heuristic prompt detection). There are no tabs: one shell per
+`warp term`. Keys: type to the shell, `Ctrl+D` exits `warp term`, `F2`
+toggles between the shell view and the **agent view**, mouse wheel /
+`PgUp`/`PgDn` scroll (the shell's own scrollback, or the transcript in
+the agent view).
 
+The bordered **prompt box** at the bottom mirrors the Warp Agent CLI rich
+input: it starts focused (just type — there is no `Ctrl+P` toggle;
+`Esc` toggles between prompt and shell typing) with a real text cursor
+(arrows, Home/End, `Ctrl+A/E/K/U/W`, ↑/↓ history). Backend events are
+shown live as OpenCode emits them (completed text parts, tool updates,
+per-step usage), and the token count is OpenCode's own per-step
+`input+output+reasoning+cache` summed — live during the turn and exact
+in the `:: Ns · tokens` footer. Enter sends to the **OpenCode
+CLI backend** (`opencode run --format json`, session resumed across turns)
+and switches to the full-width **agent view** — a Warp-style timeline with
+`❯` user rows, dim `Thought for Ns` rows, `✓` tool steps (`Ran \`…\``,
+`Read …`, `Grepped for …, N matching files`) and a `:: Ns · tokens` footer
+per turn (mouse wheel / PgUp/PgDn scroll — new output no longer yanks a
+scrolled-up view to the bottom; assistant text is Markdown-rendered:
+bold/italic/code/headings/lists/quotes/tables; reasoning text streams
+live when a backend emits it in plaintext — providers that encrypt
+reasoning show token counts only; `F2` flips back to the shell view, which keeps
+running). Warp-like frontend, OpenCode backend; override the binary/model
+with `WARP_NANO_OPENCODE_BIN` / `WARP_NANO_MODEL`.
+
+Rich-input interactions, as in Warp: a leading `!` runs the line in the
+shell (rendered as a slate chip, with a green `Shell mode`
+line under the box; otherwise `Agent mode`), `@` opens a file-mention
+picker over the box (↑/↓ + Tab/Enter, lavender selection, `File`/`Dir`
+column), and `/` opens the command picker — `/mode [agent|shell]`,
+`/clear`, `/new`, `/model`, `/help`, `/exit` run locally instead of being
+sent to the agent. `Esc` dismisses the picker, then returns focus to the
+shell. On startup the welcome overlay shows project path,
+AGENTS.md/skills status, and MCP status over blank rows.
+Exits when the shell exits (or on `Ctrl+D`).
 Deliberate cuts vs Warp: text-grid rendering inside your terminal window
 (no separate GUI window/GPU), heuristic block detection (no exit codes or
-durations, no block selection/copy), no split panes beyond the agent pane,
-no mouse/scrollbar, no account/cloud features.
+durations, no block selection/copy), no tabs and no split panes (the agent
+view replaces the shell view while it is open), no account/cloud features.
+
+Rendering is flicker-free by construction: a frame is drawn into a scratch
+buffer, split into chunks that each start with an absolute cursor move,
+and only chunks that differ from the previous frame are written — inside a
+synchronized-output block (`ESC[?2026h`/`l`). Idle frames write nothing;
+a scroll rewrites just the transcript rows. The rendered transcript
+(Markdown/wrap pass) is cached and redone only when text or width changes.
 
 ## Development
 
@@ -152,10 +184,10 @@ no mouse/scrollbar, no account/cloud features.
 cargo test
 ```
 
-- 23 unit tests: catalog (84 actions), wire shapes, RFC 3339/UUID helpers,
+- 58 unit tests: catalog (84 actions), wire shapes, RFC 3339/UUID helpers,
   discovery scan/prune/authority, selection, HTTP mock-server client,
   warpctrl parsing/selectors/rendering/mode mapping.
-- 15 binary tests (`tests/cli.rs`): help/version/completions, empty-instance
+- 16 binary tests (`tests/cli.rs`): help/version/completions, empty-instance
   contracts in pretty/json/ndjson, no-Oz rejection, dump commands, worker
   and URL exclusions.
 - 3 end-to-end mock-instance tests (`tests/mock_instance.rs`, Unix only —
@@ -167,7 +199,8 @@ Layout: `src/main.rs` (dispatch + warp parser) · `src/control.rs`
 (warpctrl clap tree + command mapping + output) · `src/client.rs`
 (broker + loopback HTTP) · `src/discovery.rs` (records/selection) ·
 `src/proto.rs` (envelopes/params/errors) · `src/catalog.rs` (84 actions) ·
-`src/term.rs` (PTY tabs + agent pane TUI).
+`src/term.rs` (PTY shell + agent view TUI) · `src/theme.rs` (OG Warp Dark
+theme tokens shared by `warp term` and the `warp ui` menu).
 Dependencies: `clap`, `clap_complete`, `serde`, `serde_json` for the CLI;
 `crossterm`, `portable-pty`, `vt100` for the terminal — no async runtime,
 no reqwest/chrono/uuid/thiserror (hand-rolled std equivalents).

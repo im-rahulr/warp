@@ -26,6 +26,7 @@ mod control;
 mod discovery;
 mod proto;
 mod term;
+mod theme;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -369,12 +370,14 @@ pub enum WarpCommand {
     /// Launch a simple interactive terminal menu.
     Ui,
 
-    /// Launch the nano terminal environment (fullscreen TUI: shell tabs + agent pane).
+    /// Launch the nano terminal environment (fullscreen TUI: one shell + agent view).
     ///
-    /// Keys inside: type to the shell, Ctrl+T new tab, Ctrl+W close tab,
-    /// Alt+1-9 switch tab, F2 toggle the right pane, Ctrl+P focus the bottom
-    /// prompt box (Enter sends to the OpenCode CLI backend, streamed into the
-    /// chat pane; prefix `!` runs in the shell tab).
+    /// Keys inside: the bottom prompt box starts focused (just type; Enter
+    /// sends to the OpenCode CLI backend, streamed live into the agent
+    /// view; prefix `!` runs in the shell), Esc toggles prompt/shell
+    /// typing, Ctrl+D exits, mouse wheel / PgUp / PgDn scroll (shell
+    /// scrollback or transcript), F2 toggles the agent / shell view.
+    /// There are no tabs.
     Term,
 }
 
@@ -599,27 +602,91 @@ fn ui_command(choice: &str) -> Option<Vec<&'static str>> {
     }
 }
 
+/// Truecolor segment helpers for `warp ui` on a TTY (OG Warp theme).
+fn ui_fg(c: theme::Rgb) -> String {
+    format!("\u{1b}[38;2;{};{};{}m", c.0, c.1, c.2)
+}
+
+fn ui_bg(c: theme::Rgb) -> String {
+    format!("\u{1b}[48;2;{};{};{}m", c.0, c.1, c.2)
+}
+
+const UI_RESET: &str = "\u{1b}[0m";
+const UI_BOLD: &str = "\u{1b}[1m";
+
+/// One full-width OG tab-strip bar line (surface_1 background) for `warp ui`.
+fn ui_bar(text: &str, fg: theme::Rgb, width: usize) -> String {
+    let shown: String = text.chars().take(width).collect();
+    let pad = width.saturating_sub(shown.chars().count());
+    format!(
+        "{}{UI_BOLD}{}{}{}{UI_RESET}",
+        ui_bg(theme::SURFACE_1),
+        ui_fg(fg),
+        shown,
+        " ".repeat(pad),
+    )
+}
+
 /// Simple interactive terminal menu over the warpctrl actions. This is a
 /// text UI in the same terminal window (no separate screen/GUI): it loops
 /// prompt -> action -> output until you choose Exit or close input (EOF).
+/// On a TTY it is dressed in the OG Warp Dark theme (`crate::theme`):
+/// surface_1 header strip, white title, accent menu numbers. Piped output
+/// stays byte-for-byte plain.
 fn run_ui() -> u8 {
-    use std::io::{BufRead as _, Write as _};
+    use std::io::{BufRead as _, IsTerminal as _, Write as _};
+
+    let styled = std::io::stdout().is_terminal();
+    let width = crossterm::terminal::size()
+        .map(|(w, _)| w as usize)
+        .unwrap_or(80)
+        .max(20);
+    const MENU: [(&str, &str); 8] = [
+        ("1", "List instances"),
+        ("2", "App ping"),
+        ("3", "App version"),
+        ("4", "Tab list"),
+        ("5", "Tab create"),
+        ("6", "Action list"),
+        ("7", "Open terminal UI (fullscreen)"),
+        ("0", "Exit"),
+    ];
 
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
-    println!("warp-nano interactive UI");
-    println!("Controls a running Warp app. Type a number, then press Enter. 0 or q quits.");
+    if styled {
+        println!("{}", ui_bar(" warp-nano interactive UI", theme::FG, width));
+        println!(
+            "{}",
+            ui_bar(
+                " Controls a running Warp app. Type a number, then press Enter. 0 or q quits.",
+                theme::TEXT_SUB,
+                width,
+            )
+        );
+    } else {
+        println!("warp-nano interactive UI");
+        println!("Controls a running Warp app. Type a number, then press Enter. 0 or q quits.");
+    }
     loop {
         println!();
-        println!("1) List instances");
-        println!("2) App ping");
-        println!("3) App version");
-        println!("4) Tab list");
-        println!("5) Tab create");
-        println!("6) Action list");
-        println!("7) Open terminal UI (fullscreen)");
-        println!("0) Exit");
-        print!("Select: ");
+        if styled {
+            for (n, label) in MENU {
+                println!(
+                    "  {}{UI_BOLD}{}{UI_RESET}  {}{}{UI_RESET}",
+                    ui_fg(theme::ACCENT),
+                    n,
+                    ui_fg(theme::FG),
+                    label,
+                );
+            }
+            print!("{}{UI_BOLD}Select:{UI_RESET} ", ui_fg(theme::ACCENT));
+        } else {
+            for (n, label) in MENU {
+                println!("{n}) {label}");
+            }
+            print!("Select: ");
+        }
         let _ = std::io::stdout().flush();
 
         let Some(Ok(choice)) = lines.next() else { break };
@@ -653,6 +720,18 @@ fn run_ui() -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_bar_uses_og_surface_1_strip() {
+        let bar = ui_bar(" warp-nano interactive UI", theme::FG, 40);
+        assert!(bar.contains("\u{1b}[48;2;17;17;17m"), "surface_1 bg: {bar:?}");
+        assert!(bar.contains("\u{1b}[38;2;255;255;255m"), "og fg: {bar:?}");
+        assert!(bar.ends_with("\u{1b}[0m"), "reset at end: {bar:?}");
+        // Visible width is exactly the requested terminal width.
+        let visible = bar.replace("\u{1b}[48;2;17;17;17m", "").replace("\u{1b}[38;2;255;255;255m", "").replace("\u{1b}[1m", "").replace("\u{1b}[0m", "");
+        assert_eq!(visible.chars().count(), 40);
+        assert_eq!(ui_fg(theme::ACCENT), "\u{1b}[38;2;25;170;216m");
+    }
 
     #[test]
     fn ui_menu_mapping() {
